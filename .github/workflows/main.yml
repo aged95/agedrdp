@@ -1,0 +1,178 @@
+name: Yanzz RDP (Safer, Ephemeral)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # batasi durasi job (misal 60 menit)
+    timeout-minutes: 60
+
+    steps:
+      - name: Configure Core RDP Settings (Safer)
+        run: |
+          # Enable Remote Desktop but keep Network Level Authentication (UserAuthentication=1)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 1 -Force
+          # SecurityLayer left as default (0 lets TLS/NLA handle encryption); do not weaken it
+          Restart-Service -Name TermService -Force
+
+      - name: Create restricted RDP user (ephemeral)
+        id: make_user
+        run: |
+          Add-Type -AssemblyName System.Security
+
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 3
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 3
+          $rawPassword += $charSet.Special | Get-Random -Count 2
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+
+          # Mask the password in actions logs
+          Write-Host "::add-mask::$password"
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          # Create a non-admin user for RDP access (account expires later in cleanup)
+          if (Get-LocalUser -Name "Yanzz" -ErrorAction SilentlyContinue) {
+              # remove old if present to keep fresh
+              Remove-LocalUser -Name "Yanzz" -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 1
+          }
+
+          New-LocalUser -Name "Yanzz" -Password $securePass -AccountNeverExpires:$false -Description "Ephemeral RDP user created by GitHub Actions"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Yanzz"
+
+          # Export credentials to step output (not to logs). Use outputs to pass to later steps if needed.
+          echo "::set-output name=rdp_user::Yanzz"
+          echo "::set-output name=rdp_password::$password"
+
+      - name: Install Tailscale (stable)
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        id: tailscale_up
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (-not (Test-Path $exe)) {
+              Write-Error "Tailscale binary not found at $exe"
+              exit 1
+          }
+
+          # Start tailscale with provided auth key. Hostname uses run id.
+          & $exe up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-${{ github.run_id }} --accept-routes=false
+
+          # Wait for tailscale IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = (& $exe ip -4) 2>$null
+              $tsIP = $tsIP -split "`n" | Where-Object { $_ -match '^\d+\.' } | Select-Object -First 1
+              if ($tsIP) { break }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+
+          # Export to outputs and env
+          echo "::set-output name=tailscale_ip::$tsIP"
+          Write-Host "TAILSCALE_IP=$tsIP"
+
+      - name: Verify RDP Accessibility over Tailscale
+        env:
+          TAILSCALE_IP: ${{ steps.tailscale_up.outputs.tailscale_ip }}
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          # Test connectivity to local RDP listener (should be immediate)
+          $testLocal = Test-NetConnection -ComputerName "localhost" -Port 3389
+          if (-not $testLocal.TcpTestSucceeded) {
+              Write-Warning "RDP not listening locally on port 3389. Ensure RDP service active."
+          }
+
+          # Test via the Tailscale IP as sanity-check (this tests network route)
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel "Detailed"
+          if ($testResult.TcpTestSucceeded) {
+              Write-Host "TCP connectivity to $env:TAILSCALE_IP:3389 OK"
+          } else {
+              Write-Warning "Cannot reach RDP on Tailscale IP from runner itself. You may still be able to connect from a different Tailscale node (depends on routing/ACLs)."
+          }
+
+      - name: Allow short access window (ephemeral)
+        run: |
+          Write-Host "`n=== ACCESS WINDOW ==="
+          Write-Host "Tailscale IP: ${{ steps.tailscale_up.outputs.tailscale_ip }}"
+          Write-Host "Username: ${{ steps.make_user.outputs.rdp_user }}"
+          # password is masked in logs but available as output for later steps within the workflow
+          Write-Host "Password: (masked in logs)"
+          Write-Host "The runner will remain available for 10 minutes, then cleanup will run."
+          Write-Host "======================`n"
+
+          # Keep job alive for a limited window to allow connecting from your Tailscale device
+          Start-Sleep -Seconds 600
+
+      - name: Cleanup (always runs)
+        if: always()
+        env:
+          TAILSCALE_IP: ${{ steps.tailscale_up.outputs.tailscale_ip }}
+        run: |
+          Write-Host "Starting cleanup..."
+          # Remove ephemeral user if exists
+          if (Get-LocalUser -Name "Yanzz" -ErrorAction SilentlyContinue) {
+              try {
+                  # attempt to remove user
+                  Remove-LocalUser -Name "Yanzz" -ErrorAction Stop
+                  Write-Host "Removed user Yanzz"
+              } catch {
+                  Write-Warning "Failed to remove user: $_"
+              }
+          } else {
+              Write-Host "User Yanzz not present"
+          }
+
+          # Take tailscale down
+          $exe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $exe) {
+              & $exe down || Write-Warning "tailscale down failed or already down"
+              # uninstall tailscale packages (best-effort)
+              $msi = Get-WmiObject -Class Win32_Product | Where-Object { $_.Name -like "Tailscale*" }
+              if ($msi) {
+                  foreach ($p in $msi) {
+                      try {
+                          $p.Uninstall() | Out-Null
+                          Write-Host "Uninstalled $($p.Name)"
+                      } catch {
+                          Write-Warning "Failed uninstall $($p.Name): $_"
+                      }
+                  }
+              }
+          } else {
+              Write-Host "Tailscale binary not found, skipping uninstall"
+          }
+
+          # Optionally disable RDP again (revert)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                         -Name "fDenyTSConnections" -Value 1 -Force
+          Restart-Service -Name TermService -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Cleanup complete."
